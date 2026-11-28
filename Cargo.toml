@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/suite-platform",
+    "crates/suite-dbus",
+    "crates/suite-ui",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "advanced"] }
+tiny-skia = "0.11.4"
+tempfile = "3.15"
+rustix = { version = "1.0", features = ["fs", "process"] }
+zbus = { version = "5.5", default-features = false, features = ["tokio"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros"] }
+tracing = "0.1"
+thiserror = "2.0"
+jiff = "0.2"

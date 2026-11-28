@@ -1,0 +1,12 @@
+[package]
+name = "suite-dbus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rfd.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zbus.workspace = true
