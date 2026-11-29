@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util.workspace = true
+ksni.workspace = true
+resvg.workspace = true
 rfd.workspace = true
 thiserror.workspace = true
+tiny-skia.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zbus.workspace = true

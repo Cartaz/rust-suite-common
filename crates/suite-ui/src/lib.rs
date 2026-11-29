@@ -2,9 +2,13 @@
 //! Matches the exact visual tokens, dual Gaussian shadows, and 3-layer inset bevel
 //! of the Qt Quick reference apps while running on lightweight `iced` + `tiny-skia`.
 
+pub mod css_neu;
 pub mod neumorphic;
 pub mod styles;
 pub mod theme;
 
-pub use neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
+pub use css_neu::{CssNeuPreset, CssNeuSurface, css_neu_surface};
+pub use neumorphic::{
+    NeuKind, NeuSurface, neu_inset, neu_inset_sdf, neu_raised_soft, neu_raised_strong,
+};
 pub use theme::ThemeTokens;

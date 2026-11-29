@@ -1,21 +1,35 @@
 //! Native Linux D-Bus desktop integrations (zero subprocess spawning):
 //! - Freedesktop Notifications (`org.freedesktop.Notifications.Notify`) with hard timeout & u32 reply check
-//! - Native XDG Portal File Dialogs via `rfd`
+//! - Native XDG Portal File & Folder Dialogs via `rfd`
+//! - Native StatusNotifierItem System Tray via `ksni` + SVG rasterizer (`resvg` + `tiny-skia`)
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 use zbus::zvariant::Value;
 
+pub mod global_shortcuts;
+pub mod portal_registry;
+pub mod secret_store;
+pub mod tray;
+
+pub use secret_store::LinuxSecretStore;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbusError {
     #[error("D-Bus error: {0}")]
     Zbus(#[from] zbus::Error),
-    #[error("D-Bus notification timed out")]
+    #[error("D-Bus operation timed out")]
     Timeout,
+    #[error("Secret value is not valid UTF-8")]
+    SecretInvalidUtf8,
+    #[error("Default secret collection is unavailable")]
+    SecretCollectionMissing,
+    #[error("Secret service prompt was dismissed")]
+    SecretPromptDismissed,
 }
 
 /// Bounded Freedesktop D-Bus desktop notification client.
@@ -111,4 +125,75 @@ pub async fn save_file_dialog(
         .save_file()
         .await?;
     Some(handle.path().to_path_buf())
+}
+
+/// Opens an HTTP(S) URL, mailto URI, or local directory/file via `xdg-open` without blocking.
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    let trimmed = uri.trim();
+    let allowed = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with('/');
+    if !allowed {
+        return Err(format!("schema URI non consentito: {trimmed}"));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("xdg-open fallito: {e}"))?;
+    Ok(())
+}
+
+/// Opens a native XDG Portal single-file open dialog asynchronously with start directory and multiple filters.
+pub async fn open_file_dialog_in_dir(
+    title: &str,
+    start_dir: Option<&Path>,
+    filters: &[(&str, &[&str])],
+) -> Option<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = start_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    for (name, exts) in filters {
+        dialog = dialog.add_filter(*name, exts);
+    }
+    dialog.pick_file().await.map(|h| h.path().to_path_buf())
+}
+
+/// Opens a native XDG Portal multi-file open dialog asynchronously.
+pub async fn open_files_dialog(
+    title: &str,
+    start_dir: Option<&Path>,
+    filters: &[(&str, &[&str])],
+) -> Vec<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = start_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    for (name, exts) in filters {
+        dialog = dialog.add_filter(*name, exts);
+    }
+    dialog
+        .pick_files()
+        .await
+        .map(|handles| {
+            handles
+                .into_iter()
+                .map(|h| h.path().to_path_buf())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Opens a native XDG Portal folder picker dialog asynchronously.
+pub async fn pick_folder_dialog(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = start_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder().await.map(|h| h.path().to_path_buf())
 }

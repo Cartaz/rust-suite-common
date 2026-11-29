@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -161,6 +161,23 @@ impl FileLock {
         flock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| PlatformError::LockBusy(path.to_path_buf()))?;
         Ok(Self { _file: file })
+    }
+
+    /// Acquires an exclusive non-blocking `flock(2)` and records the current PID
+    /// inside the lock file.
+    pub fn try_acquire_with_pid(path: &Path) -> Result<Self, PlatformError> {
+        let mut lock = Self::try_acquire(path)?;
+        lock._file.set_len(0)?;
+        lock._file.seek(SeekFrom::Start(0))?;
+        writeln!(lock._file, "{}", std::process::id())?;
+        lock._file.flush()?;
+        Ok(lock)
+    }
+
+    /// Explicitly unlocks and closes the lock file.
+    pub fn release(self) {
+        let _ = flock(&self._file, FlockOperation::Unlock);
+        drop(self._file);
     }
 }
 
