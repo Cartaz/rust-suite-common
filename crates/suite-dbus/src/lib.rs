@@ -127,6 +127,40 @@ pub async fn save_file_dialog(
     Some(handle.path().to_path_buf())
 }
 
+/// Opens a native XDG Portal save-file dialog starting in `directory`.
+pub async fn save_file_dialog_in(
+    title: &str,
+    directory: &std::path::Path,
+    default_filename: &str,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_directory(directory)
+        .set_file_name(default_filename)
+        .add_filter(filter_name, extensions)
+        .save_file()
+        .await?;
+    Some(handle.path().to_path_buf())
+}
+
+/// Opens a native XDG Portal open-file dialog starting in `directory`.
+pub async fn open_file_dialog_in(
+    title: &str,
+    directory: &std::path::Path,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_directory(directory)
+        .add_filter(filter_name, extensions)
+        .pick_file()
+        .await?;
+    Some(handle.path().to_path_buf())
+}
+
 /// Opens an HTTP(S) URL, mailto URI, or local directory/file via `xdg-open` without blocking.
 pub fn open_uri(uri: &str) -> Result<(), String> {
     let trimmed = uri.trim();
