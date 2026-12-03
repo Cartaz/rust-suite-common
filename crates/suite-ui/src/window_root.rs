@@ -1,4 +1,5 @@
-//! Root of a window, which draws everything once when much of it changes.
+//! Root of a window, which draws everything once when much of it changes and keeps the keys of a
+//! focused text input from the shortcuts of the app.
 //!
 //! `iced_tiny_skia` draws the whole interface again for each changed area. A new page or a scroll
 //! changes hundreds of small areas, and took many times as long as drawing the window once.
@@ -7,8 +8,10 @@ use std::cell::RefCell;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
-use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::widget::operation::{Focusable, TextInput};
+use iced::advanced::widget::{self, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
+use iced::keyboard::{self, Key, key::Named};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 use iced_tiny_skia::Layer;
 use iced_tiny_skia::graphics::damage;
@@ -62,6 +65,28 @@ impl Frame {
         Rectangle::new(Point::ORIGIN, Size::ZERO)
             .expand([window.height, window.width])
             .expand((1 + self.whole_redraws % 4) as f32)
+    }
+}
+
+/// Operation which tells whether a text input is focused. Text editors are not counted.
+#[derive(Default)]
+struct Typing {
+    in_text_input: bool,
+    found: bool,
+}
+
+impl Operation for Typing {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    // A text input calls this and then `focusable`.
+    fn text_input(&mut self, _: Option<&widget::Id>, _: Rectangle, _: &mut dyn TextInput) {
+        self.in_text_input = true;
+    }
+
+    fn focusable(&mut self, _: Option<&widget::Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.found |= std::mem::take(&mut self.in_text_input) && state.is_focused();
     }
 }
 
@@ -134,6 +159,22 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WindowRoot<'_, Me
             shell,
             viewport,
         );
+
+        // Since iced 0.14 a text input lets go of the keys it does not use, and they would start
+        // the shortcuts of the app, such as a reload, while the user types.
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event
+            && !matches!(
+                key,
+                Key::Named(Named::Tab | Named::ArrowUp | Named::ArrowDown)
+            )
+            && !shell.is_event_captured()
+        {
+            let mut typing = Typing::default();
+            self.operate(tree, layout, renderer, &mut typing);
+            if typing.found {
+                shell.capture_event();
+            }
+        }
     }
 
     fn mouse_interaction(
@@ -225,5 +266,71 @@ mod tests {
             let areas = corners.chain([before, after]).collect();
             assert_eq!(damage::group(areas, window), [window]);
         }
+    }
+
+    fn press(key: Key, modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn a_focused_text_input_keeps_the_keys_it_does_not_use() {
+        use iced::advanced::clipboard;
+        use iced::widget::{column, text_editor, text_input};
+
+        let editor = text_editor::Content::<iced::Renderer>::new();
+        let mut root = window_root(column![
+            text_input("", "").on_input(|_| ()).width(200),
+            text_editor(&editor).on_action(|_| ()).height(100),
+        ]);
+        let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        let mut tree = Tree::new(&root as &dyn Widget<_, _, _>);
+        let window = Rectangle::with_size(Size::new(400.0, 300.0));
+        let node = root.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window.size()),
+        );
+        let mut captured = |event: &Event, at: Point| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            root.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &window,
+            );
+            shell.is_event_captured()
+        };
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let reload = press(Key::Named(Named::F5), keyboard::Modifiers::empty());
+        let quit = press(Key::Character("q".into()), keyboard::Modifiers::CTRL);
+        let tab = press(Key::Named(Named::Tab), keyboard::Modifiers::empty());
+        let input = Point::new(10.0, 10.0);
+        let editor = Point::new(10.0, 80.0);
+
+        assert!(!captured(&reload, input));
+
+        captured(&click, input);
+        assert!(captured(&reload, input));
+        assert!(captured(&quit, input));
+        assert!(!captured(&tab, input));
+
+        captured(&click, editor);
+        assert!(!captured(&reload, editor));
+        assert!(!captured(&quit, editor));
     }
 }
