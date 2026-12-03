@@ -3,9 +3,7 @@
 //! RGBA pixmaps for `iced` + `tiny-skia`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
-use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree};
@@ -15,6 +13,7 @@ use iced::{
     mouse,
 };
 
+use crate::pieces::{self, Frame, PieceCache, Pieces};
 use crate::theme::ThemeTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -293,56 +292,8 @@ struct CssCacheKey {
     color_key: [u8; 4],
 }
 
-struct CssShadowCache {
-    map: HashMap<CssCacheKey, (u64, adv_image::Handle)>,
-    tick: u64,
-    max_entries: usize,
-}
-
-impl CssShadowCache {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            tick: 0,
-            max_entries,
-        }
-    }
-
-    fn get_or_build(&mut self, key: CssCacheKey) -> adv_image::Handle {
-        self.tick = self.tick.wrapping_add(1);
-        if let Some((used, handle)) = self.map.get_mut(&key) {
-            *used = self.tick;
-            return handle.clone();
-        }
-        if self.map.len() >= self.max_entries
-            && let Some(oldest_key) = self
-                .map
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.map.remove(&oldest_key);
-        }
-        let surface_rgba = [
-            key.color_key[0] as f32 / 255.0,
-            key.color_key[1] as f32 / 255.0,
-            key.color_key[2] as f32 / 255.0,
-            key.color_key[3] as f32 / 255.0,
-        ];
-        let handle = rasterize_css_surface(
-            key.w,
-            key.h,
-            key.radius_tenths as f32 / 10.0,
-            surface_rgba,
-            key.preset,
-        );
-        self.map.insert(key, (self.tick, handle.clone()));
-        handle
-    }
-}
-
 thread_local! {
-    static CSS_CACHE: RefCell<CssShadowCache> = RefCell::new(CssShadowCache::new(64));
+    static CSS_CACHE: RefCell<PieceCache<CssCacheKey>> = RefCell::new(PieceCache::new(64));
 }
 
 #[inline]
@@ -383,113 +334,90 @@ fn over_premul(top: [f32; 4], bottom: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn rasterize_css_surface(
+fn css_surface(
     w: u32,
     h: u32,
     radius: f32,
     surface_rgba: [f32; 4],
     preset: CssNeuPreset,
-) -> adv_image::Handle {
+) -> Pieces {
     let pad = preset.pad();
-    let full_w = w.saturating_add(pad * 2).max(2);
-    let full_h = h.saturating_add(pad * 2).max(2);
-
-    // 1x resolution for small controls/dots/knobs (crisp), 0.5x for larger boxes (4x less RAM).
-    let step: u32 = if full_w <= 128 && full_h <= 128 { 1 } else { 2 };
-    let img_w = full_w.div_ceil(step).max(1);
-    let img_h = full_h.div_ceil(step).max(1);
-    let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
-
     let bx = w as f32 * 0.5;
     let by = h as f32 * 0.5;
     let r = radius.min(bx).min(by);
     let cx = pad as f32 + bx;
     let cy = pad as f32 + by;
     let (outer_layers, inset_layers) = preset.layers();
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 
-    // Fast path skip for deep interior when there are no inset shadows (or flat interior).
-    let max_inset_reach = inset_layers
+    let pixel = |x: f32, y: f32| {
+        let (px, py) = (x - cx, y - cy);
+        let body_sd = sd_round_rect(px, py, bx, by, r);
+        let body_cov = (0.5 - body_sd).clamp(0.0, 1.0);
+
+        // Outer shadows (painted outside border box only, first listed on top).
+        let mut shadows = [0.0f32; 4];
+        if body_cov < 1.0 && !outer_layers.is_empty() {
+            for s in outer_layers.iter().rev() {
+                let hx = (bx + s.spread).max(0.0);
+                let hy = (by + s.spread).max(0.0);
+                let sd = sd_round_rect(px - s.ox, py - s.oy, hx, hy, (r + s.spread).max(0.0));
+                let a = s.rgba[3] * blurred_coverage(sd, s.blur);
+                let layer = [s.rgba[0] * a, s.rgba[1] * a, s.rgba[2] * a, a];
+                shadows = over_premul(layer, shadows);
+            }
+            let clip = 1.0 - body_cov;
+            shadows[0] *= clip;
+            shadows[1] *= clip;
+            shadows[2] *= clip;
+            shadows[3] *= clip;
+        }
+
+        // Body + inset shadows (first listed on top, so apply in reverse order).
+        let body = if body_cov > 0.0 {
+            let mut rgb = [surface_rgba[0], surface_rgba[1], surface_rgba[2]];
+            for s in inset_layers.iter().rev() {
+                let hx = (bx - s.spread).max(0.0);
+                let hy = (by - s.spread).max(0.0);
+                let sd = sd_round_rect(px - s.ox, py - s.oy, hx, hy, (r - s.spread).max(0.0));
+                let a = s.rgba[3] * (1.0 - blurred_coverage(sd, s.blur));
+                rgb[0] = rgb[0] + (s.rgba[0] - rgb[0]) * a;
+                rgb[1] = rgb[1] + (s.rgba[1] - rgb[1]) * a;
+                rgb[2] = rgb[2] + (s.rgba[2] - rgb[2]) * a;
+            }
+            let alpha = surface_rgba[3] * body_cov;
+            [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
+        } else {
+            [0.0; 4]
+        };
+
+        let out = over_premul(body, shadows);
+        if out[3] <= 0.001 {
+            return [0; 4];
+        }
+        // Convert premultiplied to straight RGBA for `Handle::from_rgba`.
+        let inv_a = 1.0 / out[3];
+        [
+            byte(out[0] * inv_a),
+            byte(out[1] * inv_a),
+            byte(out[2] * inv_a),
+            byte(out[3]),
+        ]
+    };
+
+    // Further in, there is only the surface.
+    let reach = inset_layers
         .iter()
         .map(|s| s.ox.abs().max(s.oy.abs()) + s.blur * 1.5 + s.spread.max(0.0) + 2.0)
-        .fold(0.0f32, f32::max);
-    let fast_inner_x = (bx - r - max_inset_reach - 2.0).max(0.0);
-    let fast_inner_y = (by - r - max_inset_reach - 2.0).max(0.0);
-    let sr = (surface_rgba[0] * 255.0 + 0.5) as u8;
-    let sg = (surface_rgba[1] * 255.0 + 0.5) as u8;
-    let sb = (surface_rgba[2] * 255.0 + 0.5) as u8;
-    let sa = (surface_rgba[3] * 255.0 + 0.5) as u8;
-
-    let sample_offset = if step == 1 { 0.5 } else { 1.0 };
-
-    for y in 0..img_h {
-        let py = (y as f32 * step as f32 + sample_offset) - cy;
-        let row_off = (y as usize) * (img_w as usize) * 4;
-        let in_fast_row = py.abs() < fast_inner_y;
-        for x in 0..img_w {
-            let px = (x as f32 * step as f32 + sample_offset) - cx;
-            if in_fast_row && px.abs() < fast_inner_x {
-                let idx = row_off + (x as usize) * 4;
-                rgba[idx] = sr;
-                rgba[idx + 1] = sg;
-                rgba[idx + 2] = sb;
-                rgba[idx + 3] = sa;
-                continue;
-            }
-
-            let body_sd = sd_round_rect(px, py, bx, by, r);
-            let body_cov = (0.5 - body_sd).clamp(0.0, 1.0);
-
-            // Outer shadows (painted outside border box only, first listed on top).
-            let mut shadows = [0.0f32; 4];
-            if body_cov < 1.0 && !outer_layers.is_empty() {
-                for s in outer_layers.iter().rev() {
-                    let hx = (bx + s.spread).max(0.0);
-                    let hy = (by + s.spread).max(0.0);
-                    let sd = sd_round_rect(px - s.ox, py - s.oy, hx, hy, (r + s.spread).max(0.0));
-                    let a = s.rgba[3] * blurred_coverage(sd, s.blur);
-                    let layer = [s.rgba[0] * a, s.rgba[1] * a, s.rgba[2] * a, a];
-                    shadows = over_premul(layer, shadows);
-                }
-                let clip = 1.0 - body_cov;
-                shadows[0] *= clip;
-                shadows[1] *= clip;
-                shadows[2] *= clip;
-                shadows[3] *= clip;
-            }
-
-            // Body + inset shadows (first listed on top, so apply in reverse order).
-            let body = if body_cov > 0.0 {
-                let mut rgb = [surface_rgba[0], surface_rgba[1], surface_rgba[2]];
-                for s in inset_layers.iter().rev() {
-                    let hx = (bx - s.spread).max(0.0);
-                    let hy = (by - s.spread).max(0.0);
-                    let sd = sd_round_rect(px - s.ox, py - s.oy, hx, hy, (r - s.spread).max(0.0));
-                    let a = s.rgba[3] * (1.0 - blurred_coverage(sd, s.blur));
-                    rgb[0] = rgb[0] + (s.rgba[0] - rgb[0]) * a;
-                    rgb[1] = rgb[1] + (s.rgba[1] - rgb[1]) * a;
-                    rgb[2] = rgb[2] + (s.rgba[2] - rgb[2]) * a;
-                }
-                let alpha = surface_rgba[3] * body_cov;
-                [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha]
-            } else {
-                [0.0; 4]
-            };
-
-            let out = over_premul(body, shadows);
-            if out[3] <= 0.001 {
-                continue;
-            }
-            // Convert premultiplied to straight RGBA for `adv_image::Handle::from_rgba`.
-            let inv_a = 1.0 / out[3];
-            let idx = row_off + (x as usize) * 4;
-            rgba[idx] = ((out[0] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            rgba[idx + 1] = ((out[1] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            rgba[idx + 2] = ((out[2] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            rgba[idx + 3] = (out[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
-    }
-
-    adv_image::Handle::from_rgba(img_w, img_h, rgba)
+        .fold(2.0f32, f32::max);
+    let frame = Frame::new(w, h, radius, pad, reach.ceil() as u32);
+    let border = frame
+        .border()
+        .into_iter()
+        .map(|piece| (piece, pieces::rasterize(piece, pixel)));
+    border
+        .chain(pieces::plain(frame.centre(), surface_rgba.map(byte)))
+        .collect()
 }
 
 /// Container widget rendering pixel-faithful `neumorphic.frag` surfaces.
@@ -656,7 +584,6 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for CssNeuSurface
         viewport: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
-        use iced::advanced::image::Renderer as ImageRenderer;
 
         let bounds = layout.bounds();
         let w_px = bounds.width.round().max(1.0) as u32;
@@ -693,26 +620,19 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for CssNeuSurface
                 preset: self.preset,
                 color_key,
             };
-            let handle = CSS_CACHE.with(|c| c.borrow_mut().get_or_build(key));
-            let pad = self.preset.pad() as f32;
-            let draw_bounds = Rectangle {
-                x: bounds.x - pad,
-                y: bounds.y - pad,
-                width: w_px as f32 + pad * 2.0,
-                height: h_px as f32 + pad * 2.0,
-            };
-            renderer.draw_image(
-                adv_image::Image {
-                    handle,
-                    filter_method: adv_image::FilterMethod::Linear,
-                    rotation: iced::Radians(0.0),
-                    border_radius: 0.0.into(),
-                    opacity: self.opacity,
-                    snap: false,
-                },
-                draw_bounds,
-                *viewport,
-            );
+            let surface = CSS_CACHE.with(|cache| {
+                cache.borrow_mut().get_or_build(key, || {
+                    css_surface(
+                        w_px,
+                        h_px,
+                        key.radius_tenths as f32 / 10.0,
+                        color_key.map(|channel| channel as f32 / 255.0),
+                        self.preset,
+                    )
+                })
+            });
+            let pad = self.preset.pad();
+            pieces::draw(renderer, &surface, bounds, pad, self.opacity, viewport);
 
             // Crisp 1px accent ring (`outer1: [0,0,0,1, accentBorder]`) drawn vectorially.
             if self.preset.accent_ring() {
