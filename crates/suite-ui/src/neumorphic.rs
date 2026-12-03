@@ -1038,6 +1038,7 @@ mod tests {
             (110.0, 5.0, 900.0, 40.0, 999.0),
             (7.0, 119.0, 250.0, 250.0, 0.0),
             (3.0, 3.0, 42.0, 42.0, 16.0),
+            (75.0, 75.0, 400.0, 400.0, 28.0),
         ] {
             let bounds = Rectangle::new(iced::Point::new(x, y), Size::new(w, h));
             let tiles = plate_tiles(bounds, radius, Color::WHITE);
