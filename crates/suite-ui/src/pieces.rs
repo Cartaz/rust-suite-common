@@ -215,6 +215,15 @@ pub(crate) fn draw(
         1.0
     };
     for (piece, handle) in pieces.iter() {
+        let bounds = Rectangle {
+            x: x + piece.x as f32,
+            y: y + piece.y as f32,
+            width: piece.w as f32 * scale,
+            height: piece.h as f32 * scale,
+        };
+        if !bounds.intersects(viewport) {
+            continue;
+        }
         renderer.draw_image(
             adv_image::Image {
                 handle: handle.clone(),
@@ -224,12 +233,7 @@ pub(crate) fn draw(
                 opacity,
                 snap: false,
             },
-            Rectangle {
-                x: x + piece.x as f32,
-                y: y + piece.y as f32,
-                width: piece.w as f32 * scale,
-                height: piece.h as f32 * scale,
-            },
+            bounds,
             *viewport,
         );
     }
