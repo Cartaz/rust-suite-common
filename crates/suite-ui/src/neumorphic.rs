@@ -204,37 +204,55 @@ fn straight_rgba(acc: [f32; 4], opacity: f32) -> [u8; 4] {
     ]
 }
 
-/// How far the shadow reaches under the edge of its plate.
+/// How far the shadow reaches inside the edge of its plate, which it darkens a little: the
+/// renderer draws images above the quads of the same layer.
 const OVERLAP: u32 = 4;
 
 /// Split the shadow of a plate into the pieces around it, leaving out the empty centre.
 fn frame_pieces(w: u32, h: u32, radius: f32, pad: u32) -> Vec<Piece> {
     let full_w = w + pad * 2;
     let full_h = h + pad * 2;
+    let radius = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
     let corner = pad + radius.ceil() as u32 + OVERLAP;
     let edge = pad + OVERLAP;
-    if full_w <= corner * 2 || full_h <= corner * 2 {
-        return vec![Piece {
-            x: 0,
-            y: 0,
-            w: full_w,
-            h: full_h,
-        }];
+    // Spans from the start to the end of a side, and whether they belong to a corner.
+    let split = |full: u32| {
+        if full > corner * 2 {
+            vec![
+                (0, corner, true),
+                (corner, full - corner * 2, false),
+                (full - corner, corner, true),
+            ]
+        } else {
+            vec![(0, full, true)]
+        }
+    };
+    // Both bands along the sides, or everything when they would meet.
+    let bands = |full: u32| {
+        if full > edge * 2 {
+            vec![(0, edge), (full - edge, edge)]
+        } else {
+            vec![(0, full)]
+        }
+    };
+    let (columns, rows) = (split(full_w), split(full_h));
+    let mut pieces = Vec::new();
+    for &(x, w, corner_x) in &columns {
+        for &(y, h, corner_y) in &rows {
+            if corner_x && corner_y {
+                pieces.push(Piece { x, y, w, h });
+            }
+        }
+        if !corner_x {
+            pieces.extend(bands(full_h).iter().map(|&(y, h)| Piece { x, y, w, h }));
+        }
     }
-    let (right, bottom) = (full_w - corner, full_h - corner);
-    let (mid_w, mid_h) = (right - corner, bottom - corner);
-    [
-        (0, 0, corner, corner),
-        (corner, 0, mid_w, edge),
-        (right, 0, corner, corner),
-        (0, corner, edge, mid_h),
-        (full_w - edge, corner, edge, mid_h),
-        (0, bottom, corner, corner),
-        (corner, full_h - edge, mid_w, edge),
-        (right, bottom, corner, corner),
-    ]
-    .map(|(x, y, w, h)| Piece { x, y, w, h })
-    .to_vec()
+    for &(y, h, corner_y) in &rows {
+        if !corner_y {
+            pieces.extend(bands(full_w).iter().map(|&(x, w)| Piece { x, y, w, h }));
+        }
+    }
+    pieces
 }
 
 /// Rasterize one piece of the analytical dual Gaussian shadow of a `w` x `h` plate.
@@ -391,10 +409,11 @@ fn mix(base: Color, over: Color, amount: f32) -> Color {
     )
 }
 
-/// Side of the tiles a plate is made of.
-const TILE: f32 = 128.0;
+/// Distance between the lines splitting a plate. Wayland scales are multiples of 1/120, so these
+/// lines always fall between two pixels and antialiasing leaves no trace of them.
+const GRID: f32 = 120.0;
 
-/// Tiles of a plate with a 1px edge: first the edge, then the surface inside it.
+/// Quads of a plate with a 1px edge: first the edge, then the surface inside it.
 ///
 /// `iced_tiny_skia` fills every quad touching a damaged region in full, so a plate drawn as a
 /// single quad costs as much as the whole panel for each region.
@@ -403,37 +422,70 @@ fn plate_tiles(
     radius: f32,
     edge: Color,
 ) -> Vec<(Rectangle, border::Radius, Color)> {
-    let inner = Rectangle {
-        x: bounds.x + 1.0,
-        y: bounds.y + 1.0,
-        width: (bounds.width - 2.0).max(0.0),
-        height: (bounds.height - 2.0).max(0.0),
-    };
-    let mut tiles = rounded_tiles(bounds, radius);
-    // The surface hides the edge tiles that do not touch the border.
-    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
-    tiles.retain(|(tile, _)| {
-        tile.x < inner.x
-            || tile.y < inner.y
-            || tile.x + tile.width > right - 0.5
-            || tile.y + tile.height > bottom - 0.5
+    let radius = radius.min(bounds.width / 2.0).min(bounds.height / 2.0);
+    let xs = grid_lines(bounds.x, bounds.width, radius);
+    let ys = grid_lines(bounds.y, bounds.height, radius);
+
+    let (left, right) = (bounds.x, bounds.x + bounds.width);
+    let (top, bottom) = (bounds.y, bounds.y + bounds.height);
+    let is_end = |lines: &[f32], start: f32| start == lines[0] || start == lines[lines.len() - 2];
+    let corners = rounded_tiles(&xs, &ys, radius)
+        .into_iter()
+        .filter(|(tile, _)| is_end(&xs, tile.x) && is_end(&ys, tile.y));
+    // Sides between the corners, half covered by the surface.
+    const SIDE: f32 = 2.0;
+    let mut sides = Vec::new();
+    if let [first, .., last] = xs[1..xs.len() - 1] {
+        sides.push((first, top, last - first, SIDE));
+        sides.push((first, bottom - SIDE, last - first, SIDE));
+    }
+    if let [first, .., last] = ys[1..ys.len() - 1] {
+        sides.push((left, first, SIDE, last - first));
+        sides.push((right - SIDE, first, SIDE, last - first));
+    }
+    let sides = sides.into_iter().map(|(x, y, width, height)| {
+        let side = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        (side, 0.0.into())
     });
-    let edge = tiles.into_iter().map(|(tile, r)| (tile, r, edge));
-    let surface = rounded_tiles(inner, (radius - 1.0).max(0.0))
+
+    let inset = |lines: &[f32]| {
+        let mut lines = lines.to_vec();
+        let end = lines.len() - 1;
+        lines[0] += 1.0;
+        lines[end] = (lines[end] - 1.0).max(lines[0]);
+        lines
+    };
+    let surface = rounded_tiles(&inset(&xs), &inset(&ys), (radius - 1.0).max(0.0))
         .into_iter()
         .map(|(tile, r)| (tile, r, ThemeTokens::SURFACE));
-    edge.chain(surface).collect()
+    corners
+        .chain(sides)
+        .map(|(tile, r)| (tile, r, edge))
+        .chain(surface)
+        .collect()
 }
 
-/// Split a rounded rectangle into tiles; only those in the corners are rounded.
-fn rounded_tiles(bounds: Rectangle, radius: f32) -> Vec<(Rectangle, border::Radius)> {
-    // Neighbours overlap, so that antialiasing leaves no seam between them.
-    const SEAM: f32 = 1.0;
-    let radius = radius.min(bounds.width / 2.0).min(bounds.height / 2.0);
-    let count = |length: f32| (length / TILE.max(radius * 2.0)).floor().max(1.0) as usize;
-    let (columns, rows) = (count(bounds.width), count(bounds.height));
-    let (w, h) = (bounds.width / columns as f32, bounds.height / rows as f32);
+/// Start, grid lines and end of one side of a plate, leaving room for its corners.
+fn grid_lines(start: f32, length: f32, radius: f32) -> Vec<f32> {
+    let (first, last) = (start + radius + 1.0, start + length - radius - 1.0);
+    let mut lines = vec![start];
+    let mut line = (first / GRID).ceil() * GRID;
+    while line <= last {
+        lines.push(line);
+        line += GRID;
+    }
+    lines.push(start + length);
+    lines
+}
 
+/// Split a rounded rectangle at the given lines; only the tiles in the corners are rounded.
+fn rounded_tiles(xs: &[f32], ys: &[f32], radius: f32) -> Vec<(Rectangle, border::Radius)> {
+    let (columns, rows) = (xs.len() - 1, ys.len() - 1);
     let mut tiles = Vec::with_capacity(columns * rows);
     for row in 0..rows {
         for column in 0..columns {
@@ -442,10 +494,10 @@ fn rounded_tiles(bounds: Rectangle, radius: f32) -> Vec<(Rectangle, border::Radi
             let corner = |rounded: bool| if rounded { radius } else { 0.0 };
             tiles.push((
                 Rectangle {
-                    x: bounds.x + column as f32 * w,
-                    y: bounds.y + row as f32 * h,
-                    width: if last { w } else { w + SEAM },
-                    height: if bottom { h } else { h + SEAM },
+                    x: xs[column],
+                    y: ys[row],
+                    width: xs[column + 1] - xs[column],
+                    height: ys[row + 1] - ys[row],
                 },
                 border::Radius {
                     top_left: corner(first && top),
@@ -727,8 +779,8 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 })
             });
             // Whole coordinates: the renderer truncates them one piece at a time.
-            let x = (bounds.x - params.pad as f32).trunc();
-            let y = (bounds.y - params.pad as f32).trunc();
+            let x = bounds.x.round() - params.pad as f32;
+            let y = bounds.y.round() - params.pad as f32;
             for (piece, handle) in shadows.iter() {
                 renderer.draw_image(
                     adv_image::Image {
@@ -969,36 +1021,81 @@ impl<'a, Message: 'a> From<NeuSurface<'a, Message>> for Element<'a, Message> {
 mod tests {
     use super::*;
 
+    /// Colour of the last tile covering the point, ignoring the corners.
+    fn colour_at(tiles: &[(Rectangle, border::Radius, Color)], x: f32, y: f32) -> Option<Color> {
+        let point = iced::Point::new(x, y);
+        let tile = tiles.iter().rev().find(|(tile, ..)| tile.contains(point));
+        tile.map(|(_, _, color)| *color)
+    }
+
     #[test]
-    fn plate_tiles_cover_the_plate_and_only_corners_are_rounded() {
-        let bounds = Rectangle {
-            x: 10.0,
-            y: 20.0,
-            width: 1156.4,
-            height: 816.7,
-        };
-        let tiles = rounded_tiles(bounds, 28.0);
-        let rounded = tiles.iter().filter(|(_, r)| *r != 0.0.into()).count();
-        assert_eq!(rounded, 4);
-        for y in 0..816 {
-            for x in 0..1156 {
-                let point = iced::Point::new(10.5 + x as f32, 20.5 + y as f32);
-                assert!(tiles.iter().any(|(tile, _)| tile.contains(point)));
+    fn plate_tiles_draw_the_surface_inside_a_1px_edge() {
+        for (x, y, w, h, radius) in [
+            (10.0, 20.0, 1156.0, 816.0, 28.0),
+            (10.5, 20.25, 1156.5, 816.75, 28.0),
+            (110.0, 5.0, 900.0, 40.0, 999.0),
+            (7.0, 119.0, 250.0, 250.0, 0.0),
+            (3.0, 3.0, 42.0, 42.0, 16.0),
+        ] {
+            let bounds = Rectangle::new(iced::Point::new(x, y), Size::new(w, h));
+            let tiles = plate_tiles(bounds, radius, Color::WHITE);
+            for row in 0..h as u32 {
+                for column in 0..w as u32 {
+                    let (dx, dy) = (column as f32 + 0.1, row as f32 + 0.1);
+                    let edge = dx < 1.0 || dy < 1.0 || dx >= w - 1.0 || dy >= h - 1.0;
+                    let expected = if edge {
+                        Color::WHITE
+                    } else {
+                        ThemeTokens::SURFACE
+                    };
+                    assert_eq!(colour_at(&tiles, x + dx, y + dy), Some(expected));
+                }
+            }
+            for (tile, ..) in &tiles {
+                assert!(tile.is_within(&bounds.expand(0.01)));
             }
         }
-        for (tile, _) in &tiles {
-            assert!(tile.is_within(&bounds.expand(0.01)));
+        // Nothing to draw, nothing to panic about.
+        plate_tiles(
+            Rectangle::with_size(Size::new(0.5, 0.0)),
+            16.0,
+            Color::WHITE,
+        );
+    }
+
+    #[test]
+    fn plate_tiles_split_only_on_whole_pixels_and_round_only_the_corners() {
+        let xs = grid_lines(10.5, 1156.4, 28.0);
+        assert!(xs.len() > 8);
+        for line in &xs[1..xs.len() - 1] {
+            assert_eq!(line % GRID, 0.0);
+            assert!((38.5..1138.9).contains(line));
         }
+        let tiles = rounded_tiles(&xs, &xs, 28.0);
+        let rounded = tiles.iter().filter(|(_, r)| *r != 0.0.into()).count();
+        assert_eq!(rounded, 4);
+        // Tiles do not overlap: their areas add up.
+        let area: f32 = tiles.iter().map(|(tile, _)| tile.area()).sum();
+        assert!((area - 1156.4 * 1156.4).abs() < 1.0);
+
         // A small plate is a single tile, rounded all around.
-        let small = rounded_tiles(Rectangle::with_size(Size::new(42.0, 42.0)), 16.0);
-        assert_eq!(small.len(), 1);
-        assert_eq!(small[0].1, 16.0.into());
+        let small = rounded_tiles(&[0.0, 42.0], &[0.0, 42.0], 16.0);
+        assert_eq!(
+            small,
+            vec![(Rectangle::with_size(Size::new(42.0, 42.0)), 16.0.into())]
+        );
     }
 
     #[test]
     fn shadow_pieces_cover_the_whole_frame_without_overlapping() {
         let params = NeuKind::RaisedStrong.shadow_params().unwrap();
-        for (w, h, radius) in [(300, 200, 28.0), (90, 42, 14.0), (20, 20, 10.0)] {
+        for (w, h, radius) in [
+            (300, 200, 28.0),
+            (90, 42, 14.0),
+            (20, 20, 10.0),
+            (300, 24, 12.0),
+            (40, 300, 999.0),
+        ] {
             let pieces = frame_pieces(w, h, radius, params.pad);
             let (full_w, full_h) = (w + params.pad * 2, h + params.pad * 2);
             let (bx, by) = (w as f32 * 0.5, h as f32 * 0.5);
