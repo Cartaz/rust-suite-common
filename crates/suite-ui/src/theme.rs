@@ -44,6 +44,7 @@ pub fn app_theme() -> iced::Theme {
             text: ThemeTokens::TEXT,
             primary: ThemeTokens::ACCENT,
             success: ThemeTokens::ACCENT,
+            warning: ThemeTokens::ACCENT,
             danger: ThemeTokens::ACCENT,
         },
     )
