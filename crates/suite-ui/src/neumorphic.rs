@@ -470,9 +470,11 @@ fn plate_tiles(
         .collect()
 }
 
-/// Start, grid lines and end of one side of a plate, leaving room for its corners.
+/// Start, grid lines and end of one side of a plate. Tiles in the corners are at least twice the
+/// radius, because the renderer limits it to half of the quad.
 fn grid_lines(start: f32, length: f32, radius: f32) -> Vec<f32> {
-    let (first, last) = (start + radius + 1.0, start + length - radius - 1.0);
+    let corner = radius * 2.0 + 1.0;
+    let (first, last) = (start + corner, start + length - corner);
     let mut lines = vec![start];
     let mut line = (first / GRID).ceil() * GRID;
     while line <= last {
@@ -1054,6 +1056,11 @@ mod tests {
             for (tile, ..) in &tiles {
                 assert!(tile.is_within(&bounds.expand(0.01)));
             }
+            // The renderer draws the radius it is asked for.
+            for (tile, r, _) in &tiles {
+                let room = tile.width.min(tile.height) / 2.0;
+                assert!(<[f32; 4]>::from(*r).iter().all(|r| *r <= room));
+            }
         }
         // Nothing to draw, nothing to panic about.
         plate_tiles(
@@ -1069,7 +1076,7 @@ mod tests {
         assert!(xs.len() > 8);
         for line in &xs[1..xs.len() - 1] {
             assert_eq!(line % GRID, 0.0);
-            assert!((38.5..1138.9).contains(line));
+            assert!((66.5..1110.9).contains(line));
         }
         let tiles = rounded_tiles(&xs, &xs, 28.0);
         let rounded = tiles.iter().filter(|(_, r)| *r != 0.0.into()).count();
