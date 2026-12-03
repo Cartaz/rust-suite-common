@@ -5,15 +5,10 @@
 //!   with a bounded LRU RGBA cache (including `depth`, `active`, and `selected` orange rim/glow).
 //! - `RaisedStrong` / `RaisedSoft` / `RaisedHover` render exact analytical Gaussian SDF dual
 //!   shadows (dark lower-right + light upper-left + optional `selected` orange glow) into a
-//!   bounded LRU RGBA cache. Only the frame around the plate is drawn, in small pieces:
-//!   `iced_tiny_skia` blits every image touching a damaged region in full, so one image per
-//!   panel made every redraw slow.
+//!   bounded LRU RGBA cache, only around the plate.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
 
-use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree};
@@ -23,6 +18,7 @@ use iced::{
     border, mouse,
 };
 
+use crate::pieces::{self, Frame, PieceCache, Pieces};
 use crate::theme::ThemeTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,59 +87,12 @@ struct CacheKey {
     selected: bool,
 }
 
-/// Area of a shadow, relative to its top-left corner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Piece {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-type Shadows = Rc<[(Piece, adv_image::Handle)]>;
-
-struct ShadowCache {
-    map: HashMap<CacheKey, (u64, Shadows)>,
-    tick: u64,
-    max_entries: usize,
-}
-
-impl ShadowCache {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            tick: 0,
-            max_entries,
-        }
-    }
-
-    fn get_or_build(&mut self, key: CacheKey, build: impl FnOnce() -> Shadows) -> Shadows {
-        self.tick = self.tick.wrapping_add(1);
-        if let Some((used, shadows)) = self.map.get_mut(&key) {
-            *used = self.tick;
-            return shadows.clone();
-        }
-        if self.map.len() >= self.max_entries
-            && let Some(oldest_key) = self
-                .map
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.map.remove(&oldest_key);
-        }
-        let shadows = build();
-        self.map.insert(key, (self.tick, shadows.clone()));
-        shadows
-    }
-}
-
 thread_local! {
-    static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(32));
+    static SHADOW_CACHE: RefCell<PieceCache<CacheKey>> = RefCell::new(PieceCache::new(32));
 }
 
 #[inline]
-fn sd_round_rect(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+pub(crate) fn sd_round_rect(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let qx = px.abs() - bx + r;
     let qy = py.abs() - by + r;
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
@@ -208,76 +157,20 @@ fn straight_rgba(acc: [f32; 4], opacity: f32) -> [u8; 4] {
 /// renderer draws images above the quads of the same layer.
 const OVERLAP: u32 = 4;
 
-/// Split the shadow of a plate into the pieces around it, leaving out the empty centre.
-fn frame_pieces(w: u32, h: u32, radius: f32, pad: u32) -> Vec<Piece> {
-    let full_w = w + pad * 2;
-    let full_h = h + pad * 2;
-    let radius = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
-    let corner = pad + radius.ceil() as u32 + OVERLAP;
-    let edge = pad + OVERLAP;
-    // Spans from the start to the end of a side, and whether they belong to a corner.
-    let split = |full: u32| {
-        if full > corner * 2 {
-            vec![
-                (0, corner, true),
-                (corner, full - corner * 2, false),
-                (full - corner, corner, true),
-            ]
-        } else {
-            vec![(0, full, true)]
-        }
-    };
-    // Both bands along the sides, or everything when they would meet.
-    let bands = |full: u32| {
-        if full > edge * 2 {
-            vec![(0, edge), (full - edge, edge)]
-        } else {
-            vec![(0, full)]
-        }
-    };
-    let (columns, rows) = (split(full_w), split(full_h));
-    let mut pieces = Vec::new();
-    for &(x, w, corner_x) in &columns {
-        for &(y, h, corner_y) in &rows {
-            if corner_x && corner_y {
-                pieces.push(Piece { x, y, w, h });
-            }
-        }
-        if !corner_x {
-            pieces.extend(bands(full_h).iter().map(|&(y, h)| Piece { x, y, w, h }));
-        }
-    }
-    for &(y, h, corner_y) in &rows {
-        if !corner_y {
-            pieces.extend(bands(full_w).iter().map(|&(x, w)| Piece { x, y, w, h }));
-        }
-    }
-    pieces
-}
-
-/// Rasterize one piece of the analytical dual Gaussian shadow of a `w` x `h` plate.
-fn rasterize_dual_shadow(
-    w: u32,
-    h: u32,
-    radius: f32,
-    p: ShadowParams,
-    selected: bool,
-    piece: Piece,
-) -> adv_image::Handle {
-    let mut rgba = vec![0u8; (piece.w as usize) * (piece.h as usize) * 4];
+/// Analytical dual Gaussian shadow around a `w` x `h` plate.
+fn dual_shadow(w: u32, h: u32, radius: f32, p: ShadowParams, selected: bool) -> Pieces {
     let bx = w as f32 * 0.5;
     let by = h as f32 * 0.5;
     let r = radius.min(bx).min(by);
     let cx = p.pad as f32 + bx;
     let cy = p.pad as f32 + by;
 
-    for (i, out) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let px = (piece.x + i as u32 % piece.w) as f32 + 0.5 - cx;
-        let py = (piece.y + i as u32 / piece.w) as f32 + 0.5 - cy;
+    let pixel = |x: f32, y: f32| {
+        let (px, py) = (x - cx, y - cy);
         // Nothing to draw under the plate, away from its edge.
         let plate_sd = sd_round_rect(px, py, bx, by, r);
         if plate_sd < 0.5 - OVERLAP as f32 {
-            continue;
+            return [0; 4];
         }
         // Fade out over two pixels instead of ending in a visible line.
         let fade = ((plate_sd + OVERLAP as f32 - 0.5) / 2.0).clamp(0.0, 1.0);
@@ -297,36 +190,20 @@ fn rasterize_dual_shadow(
             blend_over(&mut acc, 1.0, 0.4, 0.0, g1);
             blend_over(&mut acc, 1.0, 0.4, 0.0, g2);
         }
-        *out = straight_rgba(acc, fade);
-    }
-
-    adv_image::Handle::from_rgba(piece.w, piece.h, rgba)
+        straight_rgba(acc, fade)
+    };
+    Frame::new(w, h, radius, p.pad, OVERLAP)
+        .border()
+        .into_iter()
+        .map(|piece| (piece, pieces::rasterize(piece, pixel)))
+        .collect()
 }
 
 const INSET_SDF_PAD: u32 = 12;
 
 /// Exact pure-Rust port of `neumorphic_inset.frag` + `InsetSurface.qml` outer glow.
-fn rasterize_inset_sdf(
-    w: u32,
-    h: u32,
-    radius: f32,
-    depth: f32,
-    active: bool,
-    selected: bool,
-) -> adv_image::Handle {
+fn inset_sdf(w: u32, h: u32, radius: f32, depth: f32, active: bool, selected: bool) -> Pieces {
     let pad = if active || selected { INSET_SDF_PAD } else { 0 };
-    let full_w = w.saturating_add(pad * 2).max(2);
-    let full_h = h.saturating_add(pad * 2).max(2);
-    // Crisp 1x for tiny widgets (checkboxes, pills), 0.5x for larger boxes to keep RAM minimal.
-    let step: u32 = if full_w.saturating_mul(full_h) > 4_000 {
-        2
-    } else {
-        1
-    };
-    let img_w = full_w.div_ceil(step).max(1);
-    let img_h = full_h.div_ceil(step).max(1);
-    let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
-
     let wf = w as f32;
     let hf = h as f32;
     let bx = (wf * 0.5 - 0.75).max(1.0);
@@ -335,69 +212,74 @@ fn rasterize_inset_sdf(
     let cx = pad as f32 + wf * 0.5;
     let cy = pad as f32 + hf * 0.5;
 
-    let surf = 20.0_f32 / 255.0;
+    let surf = ThemeTokens::SURFACE.r;
     let shadow_dark_a = 0.60_f32;
     let shadow_light_a = 0.09_f32;
     let accent_a = if selected { 0.075_f32 } else { 0.035_f32 };
     let state_active = if active || selected { 1.0_f32 } else { 0.0_f32 };
-    let inv_depth = 1.0 / (depth * 0.88).max(1.0);
+    let decay = (depth * 0.88).max(1.0);
+    let inv_depth = 1.0 / decay;
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
-    for y in 0..img_h {
-        let py = (y as f32 * step as f32 + 0.5 * step as f32) - cy;
-        let row_offset = (y as usize) * (img_w as usize) * 4;
-        for x in 0..img_w {
-            let px = (x as f32 * step as f32 + 0.5 * step as f32) - cx;
-            let sd = sd_round_rect(px, py, bx, by, r);
+    let pixel = |x: f32, y: f32| {
+        let (px, py) = (x - cx, y - cy);
+        let sd = sd_round_rect(px, py, bx, by, r);
 
-            let mut acc = [0.0_f32; 4];
+        let mut acc = [0.0_f32; 4];
 
-            // Outer accent glow when active/selected (behind the inset body)
-            if selected {
-                let g1 = (0.075 * shadow_coverage(sd + 0.4, 7.0)).clamp(0.0, 1.0);
-                let g2 = (0.035 * shadow_coverage(sd + 1.0, 14.0)).clamp(0.0, 1.0);
-                blend_over(&mut acc, 1.0, 0.4, 0.0, g1);
-                blend_over(&mut acc, 1.0, 0.4, 0.0, g2);
-            } else if active {
-                let g = (0.035 * shadow_coverage(sd + 1.0, 9.0)).clamp(0.0, 1.0);
-                blend_over(&mut acc, 1.0, 0.4, 0.0, g);
-            }
-
-            let coverage = smoothstep(1.1, -0.8, sd);
-            if coverage > 0.001 {
-                let inside = (-sd).max(0.0);
-                let eps = 0.8;
-                let sx =
-                    sd_round_rect(px + eps, py, bx, by, r) - sd_round_rect(px - eps, py, bx, by, r);
-                let sy =
-                    sd_round_rect(px, py + eps, bx, by, r) - sd_round_rect(px, py - eps, bx, by, r);
-                let nx = sx + 0.0001;
-                let ny = sy + 0.0001;
-                let inv_len = 1.0 / nx.hypot(ny);
-                let nx = nx * inv_len;
-                let ny = ny * inv_len;
-
-                let edge = (-inside * inv_depth).exp();
-                let dot_dark = ((-nx - ny) * inv_sqrt2).max(0.0);
-                let dot_light = ((nx + ny) * inv_sqrt2).max(0.0);
-                let dark_w = dot_dark.powf(1.18) * edge;
-                let light_w = dot_light.powf(1.18) * edge;
-
-                let base = surf * (1.0 - shadow_dark_a * dark_w) + shadow_light_a * light_w;
-                let accent_band = (-inside / 1.85).exp() * state_active * accent_a * 0.52;
-                let r_c = (base + 1.0 * accent_band).clamp(0.0, 1.0);
-                let g_c = (base + 0.4 * accent_band).clamp(0.0, 1.0);
-                let b_c = base.clamp(0.0, 1.0);
-
-                blend_over(&mut acc, r_c, g_c, b_c, coverage);
-            }
-
-            let idx = row_offset + (x as usize) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&straight_rgba(acc, 1.0));
+        // Outer accent glow when active/selected (behind the inset body)
+        if selected {
+            let g1 = (0.075 * shadow_coverage(sd + 0.4, 7.0)).clamp(0.0, 1.0);
+            let g2 = (0.035 * shadow_coverage(sd + 1.0, 14.0)).clamp(0.0, 1.0);
+            blend_over(&mut acc, 1.0, 0.4, 0.0, g1);
+            blend_over(&mut acc, 1.0, 0.4, 0.0, g2);
+        } else if active {
+            let g = (0.035 * shadow_coverage(sd + 1.0, 9.0)).clamp(0.0, 1.0);
+            blend_over(&mut acc, 1.0, 0.4, 0.0, g);
         }
-    }
 
-    adv_image::Handle::from_rgba(img_w, img_h, rgba)
+        let coverage = smoothstep(1.1, -0.8, sd);
+        if coverage > 0.001 {
+            let inside = (-sd).max(0.0);
+            let eps = 0.8;
+            let sx =
+                sd_round_rect(px + eps, py, bx, by, r) - sd_round_rect(px - eps, py, bx, by, r);
+            let sy =
+                sd_round_rect(px, py + eps, bx, by, r) - sd_round_rect(px, py - eps, bx, by, r);
+            let nx = sx + 0.0001;
+            let ny = sy + 0.0001;
+            let inv_len = 1.0 / nx.hypot(ny);
+            let nx = nx * inv_len;
+            let ny = ny * inv_len;
+
+            let edge = (-inside * inv_depth).exp();
+            let dot_dark = ((-nx - ny) * inv_sqrt2).max(0.0);
+            let dot_light = ((nx + ny) * inv_sqrt2).max(0.0);
+            let dark_w = dot_dark.powf(1.18) * edge;
+            let light_w = dot_light.powf(1.18) * edge;
+
+            let base = surf * (1.0 - shadow_dark_a * dark_w) + shadow_light_a * light_w;
+            let accent_band = (-inside / 1.85).exp() * state_active * accent_a * 0.52;
+            let r_c = (base + 1.0 * accent_band).clamp(0.0, 1.0);
+            let g_c = (base + 0.4 * accent_band).clamp(0.0, 1.0);
+            let b_c = base.clamp(0.0, 1.0);
+
+            blend_over(&mut acc, r_c, g_c, b_c, coverage);
+        }
+        straight_rgba(acc, 1.0)
+    };
+
+    // Further in, the bevel is less than half a level of 255 and the surface is plain.
+    let reach = (decay * 3.9).ceil() as u32 + 1;
+    let frame = Frame::new(w, h, radius, pad, reach);
+    let border = frame
+        .border()
+        .into_iter()
+        .map(|piece| (piece, pieces::rasterize(piece, pixel)));
+    let surface = ThemeTokens::SURFACE.into_rgba8();
+    border
+        .chain(pieces::plain(frame.centre(), surface))
+        .collect()
 }
 
 fn mix(base: Color, over: Color, amount: f32) -> Color {
@@ -468,6 +350,56 @@ fn plate_tiles(
         .map(|(tile, r)| (tile, r, edge))
         .chain(surface)
         .collect()
+}
+
+/// Quads of opaque rounded rectangles drawn one above the other, without those each one hides.
+fn layered_tiles(layers: &[(Rectangle, f32, Color)]) -> Vec<(Rectangle, border::Radius, Color)> {
+    let mut quads = Vec::new();
+    for (i, &(rect, radius, color)) in layers.iter().enumerate() {
+        let radius = radius.min(rect.width / 2.0).min(rect.height / 2.0);
+        let xs = grid_lines(rect.x, rect.width, radius);
+        let ys = grid_lines(rect.y, rect.height, radius);
+        let hidden = |tile: &Rectangle| {
+            layers.get(i + 1).is_some_and(|(above, radius, _)| {
+                // Away from its corners, the layer above is a full rectangle.
+                let without_corners = |x: f32, y: f32| Rectangle {
+                    x: above.x + x,
+                    y: above.y + y,
+                    width: above.width - x * 2.0,
+                    height: above.height - y * 2.0,
+                };
+                tile.is_within(&without_corners(*radius, 1.0))
+                    || tile.is_within(&without_corners(1.0, *radius))
+            })
+        };
+        let tiles = rounded_tiles(&xs, &ys, radius);
+        let visible = tiles.into_iter().filter(|(tile, _)| !hidden(tile));
+        quads.extend(visible.map(|(tile, r)| (tile, r, color)));
+    }
+    quads
+}
+
+fn fill_tile(
+    renderer: &mut iced::Renderer,
+    bounds: Rectangle,
+    radius: border::Radius,
+    color: Color,
+) {
+    use iced::advanced::Renderer as _;
+
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius,
+            },
+            shadow: Shadow::default(),
+            snap: false,
+        },
+        Background::Color(color),
+    );
 }
 
 /// Start, grid lines and end of one side of a plate. Tiles in the corners are at least twice the
@@ -745,7 +677,6 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         viewport: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
-        use iced::advanced::image::Renderer as ImageRenderer;
 
         let bounds = layout.bounds();
 
@@ -761,47 +692,20 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 active: false,
                 selected: self.selected,
             };
-            let shadows = SHADOW_CACHE.with(|cache| {
+            let radius = key.radius_tenths as f32 / 10.0;
+            let shadow = SHADOW_CACHE.with(|cache| {
                 cache.borrow_mut().get_or_build(key, || {
-                    let radius = key.radius_tenths as f32 / 10.0;
-                    frame_pieces(w_px, h_px, radius, params.pad)
-                        .into_iter()
-                        .map(|piece| {
-                            let handle = rasterize_dual_shadow(
-                                w_px,
-                                h_px,
-                                radius,
-                                params,
-                                self.selected,
-                                piece,
-                            );
-                            (piece, handle)
-                        })
-                        .collect()
+                    dual_shadow(w_px, h_px, radius, params, self.selected)
                 })
             });
-            // Whole coordinates: the renderer truncates them one piece at a time.
-            let x = bounds.x.round() - params.pad as f32;
-            let y = bounds.y.round() - params.pad as f32;
-            for (piece, handle) in shadows.iter() {
-                renderer.draw_image(
-                    adv_image::Image {
-                        handle: handle.clone(),
-                        filter_method: adv_image::FilterMethod::Linear,
-                        rotation: iced::Radians(0.0),
-                        border_radius: 0.0.into(),
-                        opacity: self.opacity,
-                        snap: false,
-                    },
-                    Rectangle {
-                        x: x + piece.x as f32,
-                        y: y + piece.y as f32,
-                        width: piece.w as f32,
-                        height: piece.h as f32,
-                    },
-                    *viewport,
-                );
-            }
+            pieces::draw(
+                renderer,
+                &shadow,
+                bounds,
+                params.pad,
+                self.opacity,
+                viewport,
+            );
 
             // Plate with its 1px border (the divider matches RaisedSurface.qml:27)
             let border = if let Some(color) = self.border_override {
@@ -817,19 +721,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             };
             let edge = mix(ThemeTokens::SURFACE, border, border.a * self.opacity);
             for (rect, radius, color) in plate_tiles(bounds, self.radius, edge) {
-                renderer.fill_quad(
-                    Quad {
-                        bounds: rect,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius,
-                        },
-                        shadow: Shadow::default(),
-                        snap: false,
-                    },
-                    Background::Color(color),
-                );
+                fill_tile(renderer, rect, radius, color);
             }
         } else if self.kind == NeuKind::InsetSdf {
             let w_px = bounds.width.round().max(1.0) as u32;
@@ -848,44 +740,19 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             } else {
                 0
             };
-            let shadows = SHADOW_CACHE.with(|cache| {
+            let body = SHADOW_CACHE.with(|cache| {
                 cache.borrow_mut().get_or_build(key, || {
-                    let handle = rasterize_inset_sdf(
+                    inset_sdf(
                         w_px,
                         h_px,
                         key.radius_tenths as f32 / 10.0,
                         key.depth_tenths as f32 / 10.0,
                         self.active,
                         self.selected,
-                    );
-                    let whole = Piece {
-                        x: 0,
-                        y: 0,
-                        w: w_px + pad * 2,
-                        h: h_px + pad * 2,
-                    };
-                    Rc::new([(whole, handle)])
+                    )
                 })
             });
-            for (piece, handle) in shadows.iter() {
-                renderer.draw_image(
-                    adv_image::Image {
-                        handle: handle.clone(),
-                        filter_method: adv_image::FilterMethod::Linear,
-                        rotation: iced::Radians(0.0),
-                        border_radius: 0.0.into(),
-                        opacity: self.opacity,
-                        snap: false,
-                    },
-                    Rectangle {
-                        x: bounds.x - pad as f32 + piece.x as f32,
-                        y: bounds.y - pad as f32 + piece.y as f32,
-                        width: piece.w as f32,
-                        height: piece.h as f32,
-                    },
-                    *viewport,
-                );
-            }
+            pieces::draw(renderer, &body, bounds, pad, self.opacity, viewport);
             let border = if let Some(col) = self.border_override {
                 Some(col)
             } else if self.focused {
@@ -914,19 +781,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         } else {
             // Exact 3-layer inset bevel from InsetSurface.qml
             let r = self.radius;
-            renderer.fill_quad(
-                Quad {
-                    bounds,
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: r.into(),
-                    },
-                    shadow: Shadow::default(),
-                    snap: false,
-                },
-                Background::Color(ThemeTokens::INSET_DARK),
-            );
+            let mut layers = vec![(bounds, r, ThemeTokens::INSET_DARK)];
             if bounds.width > 4.0 && bounds.height > 4.0 {
                 let mid = Rectangle {
                     x: bounds.x + 2.0,
@@ -934,38 +789,17 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     width: bounds.width - 2.0,
                     height: bounds.height - 2.0,
                 };
-                renderer.fill_quad(
-                    Quad {
-                        bounds: mid,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: (r - 1.0).max(0.0).into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: false,
-                    },
-                    Background::Color(ThemeTokens::INSET_LIGHT),
-                );
+                layers.push((mid, (r - 1.0).max(0.0), ThemeTokens::INSET_LIGHT));
                 let inner = Rectangle {
                     x: bounds.x + 3.0,
                     y: bounds.y + 3.0,
                     width: (bounds.width - 4.0).max(0.0),
                     height: (bounds.height - 4.0).max(0.0),
                 };
-                renderer.fill_quad(
-                    Quad {
-                        bounds: inner,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: (r - 2.0).max(0.0).into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: false,
-                    },
-                    Background::Color(ThemeTokens::SURFACE),
-                );
+                layers.push((inner, (r - 2.0).max(0.0), ThemeTokens::SURFACE));
+            }
+            for (rect, radius, color) in layered_tiles(&layers) {
+                fill_tile(renderer, rect, radius, color);
             }
             if self.focused {
                 renderer.fill_quad(
@@ -1095,31 +929,35 @@ mod tests {
     }
 
     #[test]
-    fn shadow_pieces_cover_the_whole_frame_without_overlapping() {
-        let params = NeuKind::RaisedStrong.shadow_params().unwrap();
-        for (w, h, radius) in [
-            (300, 200, 28.0),
-            (90, 42, 14.0),
-            (20, 20, 10.0),
-            (300, 24, 12.0),
-            (40, 300, 999.0),
-        ] {
-            let pieces = frame_pieces(w, h, radius, params.pad);
-            let (full_w, full_h) = (w + params.pad * 2, h + params.pad * 2);
-            let (bx, by) = (w as f32 * 0.5, h as f32 * 0.5);
-            for y in 0..full_h {
-                for x in 0..full_w {
-                    let owners = pieces
-                        .iter()
-                        .filter(|p| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y))
-                        .count();
-                    let px = x as f32 + 0.5 - params.pad as f32 - bx;
-                    let py = y as f32 + 0.5 - params.pad as f32 - by;
-                    let sd = sd_round_rect(px, py, bx, by, radius.min(bx).min(by));
-                    let needed = sd >= 0.5 - OVERLAP as f32;
-                    assert!(owners == 1 || (owners == 0 && !needed), "{x},{y}: {owners}");
+    fn layered_tiles_show_the_same_as_whole_layers() {
+        let layer = |x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color| {
+            let rect = Rectangle::new(iced::Point::new(x, y), Size::new(w, h));
+            (rect, radius, color)
+        };
+        for (w, h, r) in [(900.0, 500.0, 16.0), (400.0, 40.0, 0.0), (30.0, 30.0, 15.0)] {
+            let layers = [
+                layer(10.0, 10.0, w, h, r, Color::BLACK),
+                layer(12.0, 12.0, w - 2.0, h - 2.0, r, Color::WHITE),
+                layer(13.0, 13.0, w - 4.0, h - 4.0, r, ThemeTokens::SURFACE),
+            ];
+            let tiles = layered_tiles(&layers);
+            for row in 0..h as u32 {
+                for column in 0..w as u32 {
+                    let (x, y) = (10.5 + column as f32, 10.5 + row as f32);
+                    let point = iced::Point::new(x, y);
+                    let whole = layers.iter().rev().find(|(rect, ..)| rect.contains(point));
+                    assert_eq!(colour_at(&tiles, x, y), whole.map(|(_, _, color)| *color));
                 }
             }
         }
+        // The hidden part of a large panel is not drawn.
+        let panel = layer(0.0, 0.0, 1200.0, 1200.0, 16.0, Color::BLACK);
+        let above = layer(1.0, 1.0, 1198.0, 1198.0, 16.0, Color::WHITE);
+        let area: f32 = layered_tiles(&[panel, above])
+            .iter()
+            .filter(|(_, _, color)| *color == Color::BLACK)
+            .map(|(tile, ..)| tile.area())
+            .sum();
+        assert!(area < 1200.0 * 1200.0 * 0.5);
     }
 }
