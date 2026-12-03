@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 iced.workspace = true
+iced_tiny_skia.workspace = true
 tiny-skia.workspace = true

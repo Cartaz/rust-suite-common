@@ -7,9 +7,11 @@ pub mod neumorphic;
 mod pieces;
 pub mod styles;
 pub mod theme;
+mod window_root;
 
 pub use css_neu::{CssNeuPreset, CssNeuSurface, css_neu_surface};
 pub use neumorphic::{
     NeuKind, NeuSurface, neu_inset, neu_inset_sdf, neu_raised_soft, neu_raised_strong,
 };
 pub use theme::ThemeTokens;
+pub use window_root::{WindowRoot, window_root};
