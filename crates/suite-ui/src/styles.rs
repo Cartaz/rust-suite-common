@@ -26,6 +26,7 @@ pub fn neu_button_inner(
             text_color,
             border: Border::default(),
             shadow: Shadow::default(),
+            snap: false,
         }
     }
 }
@@ -59,6 +60,7 @@ pub fn neu_button(
                     radius: ThemeTokens::CONTROL_RADIUS.into(),
                 },
                 shadow: Shadow::default(),
+                snap: false,
             }
         } else {
             button::Style {
@@ -78,13 +80,14 @@ pub fn neu_button(
                     },
                     blur_radius: if is_hovered { 12.0 } else { 10.0 },
                 },
+                snap: false,
             }
         }
     }
 }
 
 pub fn neu_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let focused_or_open = matches!(status, pick_list::Status::Opened);
+    let focused_or_open = matches!(status, pick_list::Status::Opened { .. });
     pick_list::Style {
         text_color: ThemeTokens::TEXT,
         placeholder_color: ThemeTokens::MUTED,
@@ -113,6 +116,7 @@ pub fn neu_pick_list_menu(_theme: &Theme) -> iced::overlay::menu::Style {
         text_color: ThemeTokens::TEXT,
         selected_text_color: ThemeTokens::ACCENT,
         selected_background: Background::Color(ThemeTokens::INSET_DARK),
+        shadow: Shadow::default(),
     }
 }
 
@@ -142,6 +146,7 @@ pub fn tooltip_box(_theme: &Theme) -> container::Style {
             radius: 8.0.into(),
         },
         shadow: Shadow::default(),
+        snap: false,
     }
 }
 
@@ -159,6 +164,7 @@ pub fn modal_box(_theme: &Theme) -> container::Style {
             offset: Vector::new(0.0, 12.0),
             blur_radius: 32.0,
         },
+        snap: false,
     }
 }
 
@@ -167,13 +173,13 @@ pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::
         scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. } => {
             ThemeTokens::MUTED
         }
-        scrollable::Status::Active => ThemeTokens::POPUP_BORDER,
+        scrollable::Status::Active { .. } => ThemeTokens::POPUP_BORDER,
     };
     let rail = scrollable::Rail {
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            color: scroller_color,
+            background: Background::Color(scroller_color),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -186,5 +192,15 @@ pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::
         vertical_rail: rail,
         horizontal_rail: rail,
         gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(ThemeTokens::SURFACE),
+            border: Border {
+                color: ThemeTokens::POPUP_BORDER,
+                width: 1.0,
+                radius: u32::MAX.into(),
+            },
+            shadow: Shadow::default(),
+            icon: ThemeTokens::MUTED,
+        },
     }
 }
