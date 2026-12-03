@@ -410,7 +410,7 @@ fn mix(base: Color, over: Color, amount: f32) -> Color {
 }
 
 /// Distance between the lines splitting a plate. Wayland scales are multiples of 1/120, so these
-/// lines always fall between two pixels and antialiasing leaves no trace of them.
+/// lines fall between two pixels and antialiasing leaves no trace of them.
 const GRID: f32 = 120.0;
 
 /// Quads of a plate with a 1px edge: first the edge, then the surface inside it.
@@ -443,16 +443,6 @@ fn plate_tiles(
         sides.push((left, first, SIDE, last - first));
         sides.push((right - SIDE, first, SIDE, last - first));
     }
-    let sides = sides.into_iter().map(|(x, y, width, height)| {
-        let side = Rectangle {
-            x,
-            y,
-            width,
-            height,
-        };
-        (side, 0.0.into())
-    });
-
     let inset = |lines: &[f32]| {
         let mut lines = lines.to_vec();
         let end = lines.len() - 1;
@@ -463,17 +453,39 @@ fn plate_tiles(
     let surface = rounded_tiles(&inset(&xs), &inset(&ys), (radius - 1.0).max(0.0))
         .into_iter()
         .map(|(tile, r)| (tile, r, ThemeTokens::SURFACE));
+    // With other scales, or inside a scrolled view, the surface would show its lines.
+    let mut seams = Vec::new();
+    for x in &xs[1..xs.len() - 1] {
+        seams.push((x - 1.0, top + SIDE, 2.0, bounds.height - SIDE * 2.0));
+    }
+    for y in &ys[1..ys.len() - 1] {
+        seams.push((left + SIDE, y - 1.0, bounds.width - SIDE * 2.0, 2.0));
+    }
+    let strip = |(x, y, width, height)| {
+        let rectangle = Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        (rectangle, 0.0.into())
+    };
+    let seams = seams
+        .into_iter()
+        .map(strip)
+        .map(|(tile, r)| (tile, r, ThemeTokens::SURFACE));
     corners
-        .chain(sides)
+        .chain(sides.into_iter().map(strip))
         .map(|(tile, r)| (tile, r, edge))
         .chain(surface)
+        .chain(seams)
         .collect()
 }
 
 /// Start, grid lines and end of one side of a plate. Tiles in the corners are at least twice the
 /// radius, because the renderer limits it to half of the quad.
 fn grid_lines(start: f32, length: f32, radius: f32) -> Vec<f32> {
-    let corner = radius * 2.0 + 1.0;
+    let corner = (radius * 2.0 + 1.0).max(3.0);
     let (first, last) = (start + corner, start + length - corner);
     let mut lines = vec![start];
     let mut line = (first / GRID).ceil() * GRID;
