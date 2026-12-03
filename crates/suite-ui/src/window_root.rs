@@ -16,7 +16,8 @@ use iced_tiny_skia::graphics::damage;
 /// Changed areas which take about as long to draw as the whole window.
 const MAX_AREAS: usize = 16;
 
-/// Widget to wrap the whole content of a window with.
+/// Widget to wrap the whole content of a window with. Overlays are not counted: menus and tooltips
+/// are small, and drawn after it.
 pub struct WindowRoot<'a, Message> {
     content: Element<'a, Message>,
 }
@@ -29,42 +30,38 @@ pub fn window_root<'a, Message>(
     }
 }
 
-/// Last drawn frames. The window has two buffers, so a frame may update either.
+/// Last drawn frame.
 #[derive(Default)]
-struct State(RefCell<Frames>);
+struct State(RefCell<Frame>);
 
 #[derive(Default)]
-struct Frames {
-    last: [Vec<Layer>; 2],
-    whole_redraws: u16,
+struct Frame {
+    layers: Vec<Layer>,
+    whole_redraws: u32,
 }
 
-impl Frames {
-    /// Record a frame, and tell whether to draw the window once instead of its changed areas.
-    fn record(&mut self, frame: &[Layer], window: Rectangle) -> bool {
-        let whole = self.last.iter().any(|last| {
-            let areas = damage::diff(last, frame, |layer| vec![layer.bounds], Layer::damage);
-            damage::group(areas, window).len() > MAX_AREAS
-        });
-        self.last.swap(0, 1);
-        self.last[0].clear();
-        self.last[0].extend_from_slice(frame);
-        whole
+impl Frame {
+    /// Replace the last frame, and tell whether too many areas changed.
+    fn replace(&mut self, layers: &[Layer], window: Rectangle) -> bool {
+        let areas = damage::diff(
+            &self.layers,
+            layers,
+            |layer| vec![layer.bounds],
+            Layer::damage,
+        );
+        self.layers.clear();
+        self.layers.extend_from_slice(layers);
+        damage::group(areas, window).len() > MAX_AREAS
     }
 
-    /// Bounds of an empty layer. The renderer draws the bounds of changed layers again, so those
-    /// of a whole redraw differ from the ones of the frames before.
-    fn marker(&mut self, whole: bool, window: Rectangle) -> Rectangle {
-        if !whole {
-            // Outside of the window: it costs nothing.
-            return Rectangle::new(Point::new(-2.0, -2.0), Size::new(1.0, 1.0));
-        }
-        self.whole_redraws = (self.whole_redraws + 1) % 4;
+    /// Bounds of an empty layer. When they change, the renderer draws the window once. A window has
+    /// more than one buffer, and they change for each buffer still showing an older frame.
+    fn marker(&self, window: Rectangle) -> Rectangle {
         // The renderer groups areas starting from the ones centred closest to the origin: only an
         // area centred on it takes in all the others.
         Rectangle::new(Point::ORIGIN, Size::ZERO)
             .expand([window.height, window.width])
-            .expand(f32::from(1 + self.whole_redraws))
+            .expand((1 + self.whole_redraws % 4) as f32)
     }
 }
 
@@ -178,9 +175,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WindowRoot<'_, Me
             viewport,
         );
 
-        let mut frames = tree.state.downcast_ref::<State>().0.borrow_mut();
-        let whole = frames.record(renderer.layers(), *viewport);
-        renderer.with_layer(frames.marker(whole, *viewport), |_| {});
+        let mut last = tree.state.downcast_ref::<State>().0.borrow_mut();
+        if last.replace(renderer.layers(), *viewport) {
+            last.whole_redraws = last.whole_redraws.wrapping_add(1);
+        }
+        renderer.with_layer(last.marker(*viewport), |_| {});
     }
 
     fn overlay<'b>(
@@ -214,22 +213,17 @@ mod tests {
     #[test]
     fn a_whole_redraw_takes_in_every_changed_area() {
         let window = Rectangle::with_size(Size::new(1440.0, 900.0));
-        let mut frames = Frames::default();
+        let mut frame = Frame::default();
         for _ in 0..8 {
-            let before = frames.marker(false, window);
-            let (first, second) = (frames.marker(true, window), frames.marker(true, window));
-            assert!(before != first && first != second && second != before);
-            for (previous, current) in [(before, first), (first, second), (second, before)] {
-                let corners = [0.0, 700.0, 1400.0].into_iter().flat_map(|x| {
-                    [0.0, 400.0, 850.0]
-                        .map(|y| Rectangle::new(Point::new(x, y), Size::new(40.0, 50.0)))
-                });
-                let areas = corners.chain([previous, current]).collect();
-                assert_eq!(damage::group(areas, window), [window]);
-            }
+            let before = frame.marker(window);
+            frame.whole_redraws += 1;
+            let after = frame.marker(window);
+            assert_ne!(before, after);
+            let corners = [0.0, 700.0, 1400.0].into_iter().flat_map(|x| {
+                [0.0, 400.0, 850.0].map(|y| Rectangle::new(Point::new(x, y), Size::new(40.0, 50.0)))
+            });
+            let areas = corners.chain([before, after]).collect();
+            assert_eq!(damage::group(areas, window), [window]);
         }
-        let idle = frames.marker(false, window);
-        assert_eq!(idle, frames.marker(false, window));
-        assert_eq!(idle.intersection(&window), None);
     }
 }

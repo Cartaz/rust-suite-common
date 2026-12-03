@@ -208,7 +208,12 @@ pub(crate) fn draw(
     let y = bounds.y.round() - pad as f32;
     // tiny-skia draws images without a transform one pixel too large when they start before the
     // window. This scale is too small to be seen, but is a transform; the pieces share it to meet.
-    let scale = if x < 0.0 || y < 0.0 { 0.99999 } else { 1.0 };
+    // What starts before the window also starts before the viewport, which follows scrolling.
+    let scale = if x < viewport.x || y < viewport.y {
+        0.99999
+    } else {
+        1.0
+    };
     for (piece, handle) in pieces.iter() {
         renderer.draw_image(
             adv_image::Image {

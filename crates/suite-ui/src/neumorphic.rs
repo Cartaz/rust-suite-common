@@ -271,6 +271,12 @@ fn inset_sdf(w: u32, h: u32, radius: f32, depth: f32, active: bool, selected: bo
 
     // Further in, the bevel is less than half a level of 255 and the surface is plain.
     let reach = (decay * 3.9).ceil() as u32 + 1;
+    // So is the accent, which does not depend on the depth.
+    let reach = if active || selected {
+        reach.max(9)
+    } else {
+        reach
+    };
     let frame = Frame::new(w, h, radius, pad, reach);
     let border = frame
         .border()
@@ -292,7 +298,7 @@ fn mix(base: Color, over: Color, amount: f32) -> Color {
 }
 
 /// Distance between the lines splitting a plate. Wayland scales are multiples of 1/120, so these
-/// lines always fall between two pixels and antialiasing leaves no trace of them.
+/// lines fall between two pixels unless the plate is scrolled.
 const GRID: f32 = 120.0;
 
 /// Quads of a plate with a 1px edge: first the edge, then the surface inside it.
@@ -318,12 +324,12 @@ fn plate_tiles(
     const SIDE: f32 = 2.0;
     let mut sides = Vec::new();
     if let [first, .., last] = xs[1..xs.len() - 1] {
-        sides.push((first, top, last - first, SIDE));
-        sides.push((first, bottom - SIDE, last - first, SIDE));
+        sides.push((first, top, last - first + SEAM, SIDE));
+        sides.push((first, bottom - SIDE, last - first + SEAM, SIDE));
     }
     if let [first, .., last] = ys[1..ys.len() - 1] {
-        sides.push((left, first, SIDE, last - first));
-        sides.push((right - SIDE, first, SIDE, last - first));
+        sides.push((left, first, SIDE, last - first + SEAM));
+        sides.push((right - SIDE, first, SIDE, last - first + SEAM));
     }
     let sides = sides.into_iter().map(|(x, y, width, height)| {
         let side = Rectangle {
@@ -417,6 +423,10 @@ fn grid_lines(start: f32, length: f32, radius: f32) -> Vec<f32> {
     lines
 }
 
+/// How much an opaque tile reaches into the ones after it: without this, antialiasing shows the
+/// lines between them when they fall inside a pixel.
+const SEAM: f32 = 1.0;
+
 /// Split a rounded rectangle at the given lines; only the tiles in the corners are rounded.
 fn rounded_tiles(xs: &[f32], ys: &[f32], radius: f32) -> Vec<(Rectangle, border::Radius)> {
     let (columns, rows) = (xs.len() - 1, ys.len() - 1);
@@ -430,8 +440,8 @@ fn rounded_tiles(xs: &[f32], ys: &[f32], radius: f32) -> Vec<(Rectangle, border:
                 Rectangle {
                     x: xs[column],
                     y: ys[row],
-                    width: xs[column + 1] - xs[column],
-                    height: ys[row + 1] - ys[row],
+                    width: xs[column + 1] - xs[column] + if last { 0.0 } else { SEAM },
+                    height: ys[row + 1] - ys[row] + if bottom { 0.0 } else { SEAM },
                 },
                 border::Radius {
                     top_left: corner(first && top),
@@ -916,9 +926,15 @@ mod tests {
         let tiles = rounded_tiles(&xs, &xs, 28.0);
         let rounded = tiles.iter().filter(|(_, r)| *r != 0.0.into()).count();
         assert_eq!(rounded, 4);
-        // Tiles do not overlap: their areas add up.
-        let area: f32 = tiles.iter().map(|(tile, _)| tile.area()).sum();
-        assert!((area - 1156.4 * 1156.4).abs() < 1.0);
+        // Each tile reaches a little into the next ones, so no line shows between them.
+        for (tile, _) in &tiles {
+            let (right, bottom) = (tile.x + tile.width, tile.y + tile.height);
+            for (end, lines) in [(right, &xs), (bottom, &xs)] {
+                let next = lines[1..lines.len() - 1].iter();
+                let last = (end - (10.5 + 1156.4)).abs() < 0.01;
+                assert!(last || next.into_iter().any(|line| end == line + SEAM));
+            }
+        }
 
         // A small plate is a single tile, rounded all around.
         let small = rounded_tiles(&[0.0, 42.0], &[0.0, 42.0], 16.0);
@@ -959,5 +975,32 @@ mod tests {
             .map(|(tile, ..)| tile.area())
             .sum();
         assert!(area < 1200.0 * 1200.0 * 0.5);
+    }
+
+    #[test]
+    fn no_line_shows_between_tiles_at_any_scroll_and_scale() {
+        use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Transform};
+
+        // What is below the tiles would show through.
+        let mut pixels = Pixmap::new(700, 700).unwrap();
+        let path = |tile: Rectangle| -> Path {
+            let rect = Rect::from_xywh(tile.x, tile.y, tile.width, tile.height);
+            PathBuilder::from_rect(rect.unwrap())
+        };
+        let panel = Rectangle::new(iced::Point::new(10.0, 10.0), Size::new(500.0, 500.0));
+        for (scale, scroll) in [(1.0, 0.0), (1.25, 1.0), (1.25, 2.0), (1.5, 1.0), (1.2, 0.4)] {
+            pixels.fill(tiny_skia::Color::WHITE);
+            let paint = Paint::default();
+            let transform = Transform::from_translate(-scroll, -scroll).post_scale(scale, scale);
+            for (tile, ..) in layered_tiles(&[(panel, 16.0, Color::BLACK)]) {
+                pixels.fill_path(&path(tile), &paint, FillRule::Winding, transform, None);
+            }
+            for y in 20..480 {
+                for x in 20..480 {
+                    let pixel = pixels.pixel(x, y).unwrap();
+                    assert_eq!(pixel.red(), 0, "{scale} {scroll}: {x},{y}");
+                }
+            }
+        }
     }
 }
