@@ -7,6 +7,8 @@
 #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 use std::cell::RefCell;
 
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+use iced::Point;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::operation::{Focusable, TextInput};
@@ -14,8 +16,6 @@ use iced::advanced::widget::{self, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::keyboard::{self, Key, key::Named};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, mouse};
-#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
-use iced::Point;
 #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 use iced_tiny_skia::Layer;
 #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
