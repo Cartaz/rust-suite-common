@@ -4,19 +4,25 @@
 //! `iced_tiny_skia` draws the whole interface again for each changed area. A new page or a scroll
 //! changes hundreds of small areas, and took many times as long as drawing the window once.
 
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 use std::cell::RefCell;
 
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+use iced::Point;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::operation::{Focusable, TextInput};
 use iced::advanced::widget::{self, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::keyboard::{self, Key, key::Named};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
+use iced::{Element, Event, Length, Rectangle, Size, Vector, mouse};
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 use iced_tiny_skia::Layer;
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 use iced_tiny_skia::graphics::damage;
 
 /// Changed areas which take about as long to draw as the whole window.
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 const MAX_AREAS: usize = 16;
 
 /// Widget to wrap the whole content of a window with. Overlays are not counted: menus and tooltips
@@ -33,16 +39,19 @@ pub fn window_root<'a, Message>(
     }
 }
 
-/// Last drawn frame.
+/// Last drawn frame (only needed for CPU `iced_tiny_skia` damage coalescing).
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 #[derive(Default)]
 struct State(RefCell<Frame>);
 
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 #[derive(Default)]
 struct Frame {
     layers: Vec<Layer>,
     whole_redraws: u32,
 }
 
+#[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
 impl Frame {
     /// Replace the last frame, and tell whether too many areas changed.
     fn replace(&mut self, layers: &[Layer], window: Rectangle) -> bool {
@@ -92,11 +101,25 @@ impl Operation for Typing {
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WindowRoot<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
+        #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+        {
+            tree::Tag::of::<State>()
+        }
+        #[cfg(not(all(feature = "tiny-skia", not(feature = "wgpu"))))]
+        {
+            tree::Tag::stateless()
+        }
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+        {
+            tree::State::new(State::default())
+        }
+        #[cfg(not(all(feature = "tiny-skia", not(feature = "wgpu"))))]
+        {
+            tree::State::None
+        }
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -204,8 +227,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WindowRoot<'_, Me
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        use iced::advanced::Renderer as _;
-
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -216,11 +237,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WindowRoot<'_, Me
             viewport,
         );
 
-        let mut last = tree.state.downcast_ref::<State>().0.borrow_mut();
-        if last.replace(renderer.layers(), *viewport) {
-            last.whole_redraws = last.whole_redraws.wrapping_add(1);
+        #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+        {
+            use iced::advanced::Renderer as _;
+
+            let mut last = tree.state.downcast_ref::<State>().0.borrow_mut();
+            if last.replace(renderer.layers(), *viewport) {
+                last.whole_redraws = last.whole_redraws.wrapping_add(1);
+            }
+            renderer.with_layer(last.marker(*viewport), |_| {});
         }
-        renderer.with_layer(last.marker(*viewport), |_| {});
     }
 
     fn overlay<'b>(
@@ -247,7 +273,7 @@ impl<'a, Message: 'a> From<WindowRoot<'a, Message>> for Element<'a, Message> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tiny-skia", not(feature = "wgpu")))]
 mod tests {
     use super::*;
 

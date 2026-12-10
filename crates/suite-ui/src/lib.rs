@@ -1,7 +1,7 @@
 //! Shared Dark Neumorphism design system for the Rust desktop suite.
 //! Matches the exact visual tokens, dual Gaussian shadows, and 3-layer inset bevel
-//! of the Qt Quick reference apps while running on lightweight `iced` + `tiny-skia`, the only
-//! renderer it supports.
+//! of the Qt Quick reference apps on `iced` (supporting both `tiny-skia` CPU and
+//! `wgpu` GPU renderers via crate features).
 
 pub mod css_neu;
 pub mod neumorphic;
